@@ -5,6 +5,29 @@ export const LIB = "lib_TEST";
 export const PATH = "00-inbox/pebble-index-records.md";
 export const MARKER = "<!-- pebble-relay:end -->";
 export const API_KEY = "wspc_test_key";
+export const KUSHI_ORIGIN = "https://kushi.example.com";
+export const KUSHI_VAULT = "vault_TEST";
+export const KUSHI_PATH = "journal/pebble.md";
+export const KUSHI_KEY = "kushi_ik_test";
+
+/** Env that configures only Kushi (WSPC vars removed). */
+export const KUSHI_ONLY: Partial<Env> = {
+  WSPC_API_KEY: undefined,
+  WSPC_LIBRARY_ID: undefined,
+  DESTINATION_PATH: undefined,
+  KUSHI_ORIGIN,
+  KUSHI_VAULT_ID: KUSHI_VAULT,
+  KUSHI_PATH,
+  KUSHI_INTEGRATION_KEY: KUSHI_KEY,
+};
+
+/** Env that configures Kushi on top of the default WSPC destination. */
+export const BOTH: Partial<Env> = {
+  KUSHI_ORIGIN,
+  KUSHI_VAULT_ID: KUSHI_VAULT,
+  KUSHI_PATH,
+  KUSHI_INTEGRATION_KEY: KUSHI_KEY,
+};
 
 /** 2026-11-09 05:33:20 UTC */
 export const NOW_MS = 1_794_202_400_000;
@@ -155,6 +178,103 @@ export async function sha256Hex(text: string) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export type KushiInjected =
+  | { status: number; error?: string; message?: string; headers?: Record<string, string> }
+  | { throw: Error };
+
+export interface KushiCall {
+  url: URL;
+  headers: Headers;
+  body: { heading?: string; text: string };
+}
+
+/**
+ * In-memory stand-in for a Kushi server holding one note, following the
+ * append contract of yurenju/kushi#204: append to the end of a heading's
+ * section (adding the heading at the end of the file when missing, creating
+ * the file when absent), deduplicated by Idempotency-Key.
+ */
+export class FakeKushi {
+  content: string | null = null;
+  calls: KushiCall[] = [];
+  inject: KushiInjected[] = [];
+  advance?: (ms: number) => void;
+  latencyMs = 0;
+  private replies = new Map<string, { status: number; body: unknown }>();
+
+  constructor(content: string | null = null) {
+    this.content = content;
+  }
+
+  fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const req = new Request(input, init);
+    const call: KushiCall = { url: new URL(req.url), headers: req.headers, body: JSON.parse(await req.text()) };
+    this.calls.push(call);
+    if (this.latencyMs) this.advance?.(this.latencyMs);
+
+    const injected = this.inject.shift();
+    if (injected) {
+      if ("throw" in injected) throw injected.throw;
+      return Response.json(
+        { error: injected.error ?? "injected", message: injected.message ?? "injected" },
+        { status: injected.status, headers: injected.headers },
+      );
+    }
+
+    if (req.headers.get("authorization") !== `Bearer ${KUSHI_KEY}`) return kushiError(401, "invalid_token");
+    if (req.headers.get("kushi-api-version") !== "1") return kushiError(400, "unsupported_version");
+    if (req.method !== "POST" || call.url.pathname !== `/api/vaults/${KUSHI_VAULT}/append`) {
+      return kushiError(404, "not_found");
+    }
+    if (call.url.searchParams.get("path") !== KUSHI_PATH) return kushiError(403, "out_of_scope");
+
+    const idem = req.headers.get("idempotency-key");
+    const replay = idem === null ? undefined : this.replies.get(idem);
+    if (replay) return Response.json(replay.body, { status: replay.status });
+
+    const created = this.content === null;
+    const headingAdded = this.append(call.body);
+    const reply = { status: created ? 201 : 200, body: { version: 1, hash: "h", created, headingAdded } };
+    if (idem !== null) this.replies.set(idem, reply);
+    return Response.json(reply.body, { status: reply.status });
+  };
+
+  /** The lines of the note, for assertions. */
+  get lines() {
+    return (this.content ?? "").split("\n").filter((l) => l !== "");
+  }
+
+  private append({ heading, text }: { heading?: string; text: string }): boolean {
+    const lines = this.content === null || this.content === "" ? [] : this.content.replace(/\n$/, "").split("\n");
+    let headingAdded = false;
+    if (heading === undefined) {
+      lines.push(text);
+    } else {
+      const start = lines.indexOf(heading);
+      if (start === -1) {
+        lines.push(heading, text);
+        headingAdded = true;
+      } else {
+        const level = heading.match(/^#+/)![0].length;
+        let end = start + 1;
+        while (end < lines.length) {
+          const m = lines[end]!.match(/^(#+) /);
+          if (m && m[1]!.length <= level) break;
+          end++;
+        }
+        while (end > start + 1 && lines[end - 1] === "") end--;
+        lines.splice(end, 0, text);
+      }
+    }
+    this.content = lines.join("\n") + "\n";
+    return headingAdded;
+  }
+}
+
+function kushiError(status: number, error: string) {
+  return Response.json({ error, message: error }, { status });
+}
+
 export function multipart(fields: Record<string, string>, boundary = "B") {
   let body = "";
   for (const [name, value] of Object.entries(fields)) {
@@ -225,14 +345,19 @@ export interface Logged {
   data: Record<string, unknown>;
 }
 
-export function setup(opts: { drive?: FakeDrive; env?: Partial<Env> } = {}) {
+export function setup(opts: { drive?: FakeDrive; kushi?: FakeKushi; env?: Partial<Env> } = {}) {
   const clock = new FakeClock();
   const kv = new FakeKV();
   const drive = opts.drive ?? new FakeDrive(`${MARKER}\n`);
   drive.advance = (ms) => (clock.ms += ms);
+  const kushi = opts.kushi ?? new FakeKushi();
+  kushi.advance = (ms) => (clock.ms += ms);
   const logs: Logged[] = [];
   const deps: Deps = {
-    fetch: drive.fetch,
+    fetch: (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      return url.startsWith(`${KUSHI_ORIGIN}/`) ? kushi.fetch(input, init) : drive.fetch(input, init);
+    },
     now: clock.now,
     sleep: clock.sleep,
     random: () => 0.5,
@@ -252,5 +377,5 @@ export function setup(opts: { drive?: FakeDrive; env?: Partial<Env> } = {}) {
     const res = await relay.fetch(await req, env);
     return { status: res.status, text: await res.text() };
   };
-  return { clock, kv, drive, logs, env, send };
+  return { clock, kv, drive, kushi, logs, env, send };
 }

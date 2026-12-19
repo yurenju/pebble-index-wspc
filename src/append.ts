@@ -10,7 +10,7 @@ export const BUDGET_MS = 90_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 
 /** The WSPC Drive file Entries are appended to. */
-export interface Destination {
+export interface WspcDestination {
   libraryId: string;
   path: string;
 }
@@ -18,7 +18,7 @@ export interface Destination {
 export type RepairReason = "EDIT_NO_MATCH" | "EDIT_NOT_UNIQUE";
 
 export interface Failure {
-  /** HTTP status of the last WSPC response; null for network errors and timeouts. */
+  /** HTTP status of the last response from the Destination; null for network errors and timeouts. */
   status: number | null;
   code: string | null;
   message: string | null;
@@ -45,7 +45,7 @@ type AppendDeps = Pick<Deps, "fetch" | "now" | "sleep" | "random">;
  */
 export async function appendEntry(
   entry: string,
-  dest: Destination,
+  dest: WspcDestination,
   apiKey: string,
   deps: AppendDeps,
   startedAtMs: number,
@@ -207,7 +207,7 @@ async function putContent(
 }
 
 /** Retry-After as seconds or an HTTP date, in ms from now; null when absent or unparseable. */
-function retryAfterMs(res: Response | null, nowMs: number): number | null {
+export function retryAfterMs(res: Response | null, nowMs: number): number | null {
   const value = res?.headers.get("retry-after")?.trim();
   if (!value) return null;
   if (/^\d+$/.test(value)) return Number(value) * 1000;

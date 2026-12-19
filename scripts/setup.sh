@@ -198,12 +198,15 @@ finish() {
 # the whole file before the first prompt, so an edit mid-run can't break it.
 # ──────────────────────────────────────────────────────────────────────────
 
-# pebble-relay setup: Cloudflare login → WSPC key → Destination → preflight →
+
+# pebble-relay setup: Cloudflare login → choose Destinations → WSPC (key,
+# Destination, preflight) and/or Kushi (server + key, note) → time zone →
 # KV + wrangler.toml → deploy → secrets → Pebble app → test event → logs.
-# Spec: https://github.com/yurenju/pebble-index-wspc/issues/19 (section 9).
+# Spec: https://github.com/yurenju/pebble-index-wspc/issues/19 (section 9),
+# Kushi: https://github.com/yurenju/pebble-index-wspc/issues/21.
 #
 # Nothing personal is kept in .env: the non-secret values live in the
-# git-ignored wrangler.toml, and both secrets live only in the Worker. On a
+# git-ignored wrangler.toml, and the secrets live only in the Worker. On a
 # re-run, current wrangler.toml values are offered as defaults (seeded into a
 # throwaway ENV_FILE so the library's `ask` can offer them).
 
@@ -215,11 +218,17 @@ WSPC_API="https://api.wspc.ai"
 KEY_LABEL="pebble-relay"
 DEFAULT_PATH="00-inbox/pebble-index-records.md"
 DEFAULT_TZ="Asia/Tokyo"
+DEFAULT_HEADING="# records"
+NO_HEADING="-"         # typed at the heading prompt to append at the end of the note
 LOGS_URL="https://dash.cloudflare.com/?to=/:account/workers/services/view/${WORKER_NAME}/production/observability/logs"
 
+USE_WSPC=0
+USE_KUSHI=0
 WSPC_API_KEY=""        # in memory only; never written to disk
-NEW_KEY_ID=""          # id of a key created by this run (for later revocation)
+KUSHI_INTEGRATION_KEY="" # in memory only; never written to disk
+NEW_KEY_ID=""          # id of a WSPC key created by this run (for later revocation)
 KEEP_WSPC_KEY=0        # 1 = Worker already has WSPC_API_KEY and owner keeps it
+KEEP_KUSHI_KEY=0       # 1 = Worker already has KUSHI_INTEGRATION_KEY and owner keeps it
 KEEP_SIGNING=0         # 1 = Worker already has PEBBLE_SIGNING_SECRET and owner keeps it
 PEBBLE_SIGNING_SECRET=""
 WORKER_URL=""
@@ -233,8 +242,21 @@ toml_str() {
   sed -n "s/^${1}[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*$/\1/p" "$CONFIG" | head -n1
 }
 
+# toml_has KEY: wrangler.toml sets KEY (even to "").
+toml_has() { [[ -f "$CONFIG" ]] && grep -qE "^${1}[[:space:]]*=" "$CONFIG"; }
+
 # toml_escape VALUE: escape for a TOML basic string.
 toml_escape() { local v="${1//\\/\\\\}"; printf '%s' "${v//\"/\\\"}"; }
+
+# choose "question" DEFAULT(1|0): yes/no with a default; returns success on yes.
+choose() {
+  local reply="" hint="[y/N]"
+  (( $2 )) && hint="[Y/n]"
+  printf '  %s? %s %s%s ' "$YELLOW" "$1" "$hint" "$RESET"
+  read -r reply || true
+  [[ -z "$reply" ]] && return $(( ! $2 ))
+  [[ "$reply" =~ ^[Yy] ]]
+}
 
 # worker_secrets: names of secrets already on the deployed Worker (empty if
 # the Worker doesn't exist yet).
@@ -250,7 +272,15 @@ wspc_get() {
     -H "Authorization: Bearer $WSPC_API_KEY" "$WSPC_API$1" || printf '000'
 }
 
-# destination_content: GET the Destination file; prints the HTTP status.
+# kushi_get PATH: GET against the Kushi server with the in-memory integration
+# key. Writes the body to $WORK_DIR/body and prints the HTTP status.
+kushi_get() {
+  curl -sS -o "$WORK_DIR/body" -w '%{http_code}' \
+    -H "Authorization: Bearer $KUSHI_INTEGRATION_KEY" -H "Kushi-Api-Version: 1" \
+    "$KUSHI_ORIGIN$1" || printf '000'
+}
+
+# destination_content: GET the WSPC Destination file; prints the HTTP status.
 destination_content() {
   local enc
   enc=$(jq -rn --arg p "$DESTINATION_PATH" '$p|@uri')
@@ -277,7 +307,7 @@ list_libraries() {
   fi
 }
 
-# last_entry: last "- " line of the Destination file (empty if none/unreadable).
+# last_entry: last "- " line of the WSPC Destination file (empty if none/unreadable).
 last_entry() {
   [[ "$(destination_content)" == 200 ]] || return 0
   grep -E '^- ' "$WORK_DIR/body" | tail -n1 || true
@@ -285,7 +315,8 @@ last_entry() {
 
 run_wizard() {
 
-TOTAL_STAGES=11
+# Up to 15; recomputed once the Destinations are chosen.
+TOTAL_STAGES=15
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 WORK_DIR=$(mktemp -d)
@@ -295,17 +326,26 @@ trap 'rm -rf "$WORK_DIR"; [[ -n "$TAIL_PID" ]] && kill "$TAIL_PID" 2>/dev/null; 
 # Seed the throwaway ENV_FILE with current wrangler.toml values so `ask`
 # offers them as defaults on a re-run.
 ENV_FILE="$WORK_DIR/defaults.env"
+cur_heading="$DEFAULT_HEADING"
+if toml_has KUSHI_HEADING; then
+  cur_heading=$(toml_str KUSHI_HEADING)
+  [[ -n "$cur_heading" ]] || cur_heading="$NO_HEADING"
+fi
 {
   printf "WSPC_LIBRARY_ID='%s'\n" "$(toml_str WSPC_LIBRARY_ID | grep -v XXXX || true)"
   printf "DESTINATION_PATH='%s'\n" "$(toml_str DESTINATION_PATH)"
   printf "TIMEZONE='%s'\n" "$(toml_str TIMEZONE)"
+  printf "KUSHI_ORIGIN='%s'\n" "$(toml_str KUSHI_ORIGIN | grep -v 'kushi\.example\.com' || true)"
+  printf "KUSHI_VAULT_ID='%s'\n" "$(toml_str KUSHI_VAULT_ID | grep -v '<' || true)"
+  printf "KUSHI_PATH='%s'\n" "$(toml_str KUSHI_PATH)"
+  printf "KUSHI_HEADING='%s'\n" "${cur_heading//\'/}"
 } > "$ENV_FILE"
 grep -q "^DESTINATION_PATH=''" "$ENV_FILE" && sed -i.bak "s|^DESTINATION_PATH=''|DESTINATION_PATH='$DEFAULT_PATH'|" "$ENV_FILE"
 grep -q "^TIMEZONE=''" "$ENV_FILE" && sed -i.bak "s|^TIMEZONE=''|TIMEZONE='$DEFAULT_TZ'|" "$ENV_FILE"
 
-banner "pebble-relay: deploy the Pebble → WSPC Drive Relay"
+banner "pebble-relay: deploy the Pebble → WSPC Drive / Kushi Relay"
 
-# ── 1 ─────────────────────────────────────────────────────────────────────
+# ── Check local tools ─────────────────────────────────────────────────────
 stage "Check local tools"
 missing=0
 for tool in curl jq openssl node npx; do
@@ -335,7 +375,7 @@ fi
 say "wrangler $(wrangler --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
 pause
 
-# ── 2 ─────────────────────────────────────────────────────────────────────
+# ── Log in to Cloudflare ──────────────────────────────────────────────────
 stage "Log in to Cloudflare"
 whoami_out=$(wrangler whoami 2>&1 || true)
 if grep -q "not authenticated" <<<"$whoami_out" || {
@@ -368,12 +408,40 @@ if grep -q "not authenticated" <<<"$whoami_out" || {
 fi
 pause
 
-# ── 3 ─────────────────────────────────────────────────────────────────────
+# ── Choose the Destinations ───────────────────────────────────────────────
+stage "Choose the Destinations"
+say "Every transcript becomes one Entry line in each Destination you pick:"
+note "  WSPC Drive: a file in one of your WSPC Drive libraries"
+note "  Kushi:      a note in your own Kushi server's vault, under a heading"
+# Defaults: what wrangler.toml has now; WSPC alone on a first run.
+def_wspc=1; def_kushi=0
+if [[ -f "$CONFIG" ]]; then
+  toml_has WSPC_LIBRARY_ID || def_wspc=0
+  toml_has KUSHI_ORIGIN && def_kushi=1
+fi
+while :; do
+  USE_WSPC=0; USE_KUSHI=0
+  choose "Write to WSPC Drive?" "$def_wspc" && USE_WSPC=1
+  choose "Write to a Kushi note?" "$def_kushi" && USE_KUSHI=1
+  (( USE_WSPC || USE_KUSHI )) && break
+  warn "Pick at least one Destination."
+done
+TOTAL_STAGES=$(( 10 + 3 * USE_WSPC + 2 * USE_KUSHI ))
+say ""
+say "Time zone for the 'YYYY-MM-DD HH:mm' stamp on each Entry (IANA name)."
+ask TIMEZONE "Time zone:"
+if ! node -e 'new Intl.DateTimeFormat("en", { timeZone: process.argv[1] })' "$TIMEZONE" 2>/dev/null; then
+  warn "'$TIMEZONE' isn't a valid IANA time zone"; exit 1
+fi
+existing_secrets=$(worker_secrets)
+pause
+
+if (( USE_WSPC )); then
+# ── WSPC API key ──────────────────────────────────────────────────────────
 stage "WSPC API key"
 say "The Worker writes to WSPC Drive with a long-lived API key. It is a root"
 say "key for your whole account, so it lives only in the Worker's secrets:"
 say "never in the Pebble app, never on this disk."
-existing_secrets=$(worker_secrets)
 if grep -qx WSPC_API_KEY <<<"$existing_secrets" && ! confirm "The Worker already has WSPC_API_KEY. Replace it?"; then
   KEEP_WSPC_KEY=1
   note "Keeping the current key. (It isn't stored locally, so the preflight check is skipped.)"
@@ -401,8 +469,8 @@ else
 fi
 pause
 
-# ── 4 ─────────────────────────────────────────────────────────────────────
-stage "Choose the Destination"
+# ── WSPC Destination ──────────────────────────────────────────────────────
+stage "Choose the WSPC Drive file"
 say "Every transcript is appended to one file. Pick its library:"
 list_libraries > "$WORK_DIR/libs.tsv"
 if [[ -s "$WORK_DIR/libs.tsv" ]]; then
@@ -422,17 +490,11 @@ say "Path of the file inside that library (created on the first write if missing
 ask DESTINATION_PATH "Destination path:"
 DESTINATION_PATH="${DESTINATION_PATH#/}"
 [[ -n "$DESTINATION_PATH" ]] || { warn "path can't be empty"; exit 1; }
-say ""
-say "Time zone for the 'YYYY-MM-DD HH:mm' stamp on each Entry (IANA name)."
-ask TIMEZONE "Time zone:"
-if ! node -e 'new Intl.DateTimeFormat("en", { timeZone: process.argv[1] })' "$TIMEZONE" 2>/dev/null; then
-  warn "'$TIMEZONE' isn't a valid IANA time zone"; exit 1
-fi
-printf '  %s✓%s %s : %s  (%s)\n' "$GREEN" "$RESET" "$WSPC_LIBRARY_ID" "$DESTINATION_PATH" "$TIMEZONE"
+printf '  %s✓%s %s : %s\n' "$GREEN" "$RESET" "$WSPC_LIBRARY_ID" "$DESTINATION_PATH"
 pause
 
-# ── 5 ─────────────────────────────────────────────────────────────────────
-stage "Preflight: can the key read the Destination?"
+# ── WSPC preflight ────────────────────────────────────────────────────────
+stage "Preflight: can the key read the WSPC file?"
 if [[ -z "$WSPC_API_KEY" ]]; then
   warn "Skipped: the kept key isn't available locally."
   note "If the key and library don't match, writes fail with write_failed in the logs."
@@ -450,10 +512,87 @@ else
   fi
 fi
 pause
+fi
 
-# ── 6 ─────────────────────────────────────────────────────────────────────
+if (( USE_KUSHI )); then
+# ── Kushi server and integration key ──────────────────────────────────────
+stage "Kushi server and integration key"
+ask KUSHI_ORIGIN "Kushi server URL (https://…):"
+KUSHI_ORIGIN="${KUSHI_ORIGIN%%/}"
+[[ "$KUSHI_ORIGIN" =~ ^https?://[^/]+$ ]] || { warn "'$KUSHI_ORIGIN' isn't a server URL like https://kushi.example.com"; exit 1; }
+say ""
+say "The Worker appends with a Kushi integration key that can only append, and"
+say "only to the one note. It lives only in the Worker's secrets, never on this disk."
+if grep -qx KUSHI_INTEGRATION_KEY <<<"$existing_secrets" \
+   && ! confirm "The Worker already has KUSHI_INTEGRATION_KEY. Replace it?"; then
+  KEEP_KUSHI_KEY=1
+  note "Keeping the current key. (It isn't stored locally, so the vault can't be looked up.)"
+  ask KUSHI_VAULT_ID "Vault id:"
+else
+  open_url "$KUSHI_ORIGIN/account"
+  step "Under integration keys, create a new key (name it '$KEY_LABEL')."
+  step "Capabilities: tick only ${BOLD}append${RESET}."
+  step "Scope: a single file, and enter the path of the note to write to."
+  step "Copy the key (it starts with kushi_ik_ and is shown only once)."
+  while :; do
+    ask_secret KUSHI_INTEGRATION_KEY "Paste the key:"
+    [[ "$KUSHI_INTEGRATION_KEY" == kushi_ik_* ]] || { warn "that doesn't start with kushi_ik_; paste it again"; continue; }
+    status=$(kushi_get "/api/vaults")
+    if [[ "$status" == 200 ]]; then break; fi
+    if [[ "$status" == 401 ]]; then
+      warn "Kushi rejected the key (401: revoked, expired or mistyped); paste it again."
+      continue
+    fi
+    warn "Couldn't check the key (HTTP $status): $(head -c 300 "$WORK_DIR/body")"
+    say "Check the server URL, then re-run this script."
+    exit 1
+  done
+  printf '  %s✓%s key accepted by Kushi\n' "$GREEN" "$RESET"
+  # The key only sees the vaults in its scope.
+  jq -r '(.vaults? // .) | .[]? | "\(.id)\t\(.name // "")"' "$WORK_DIR/body" > "$WORK_DIR/vaults.tsv" 2>/dev/null || : > "$WORK_DIR/vaults.tsv"
+  if [[ "$(wc -l < "$WORK_DIR/vaults.tsv" | tr -d ' ')" == 1 ]]; then
+    KUSHI_VAULT_ID=$(cut -f1 "$WORK_DIR/vaults.tsv")
+    printf '  %s✓%s vault %s\n' "$GREEN" "$RESET" "$(awk -F'\t' '{ print $2 "  " $1 }' "$WORK_DIR/vaults.tsv")"
+  elif [[ -s "$WORK_DIR/vaults.tsv" ]]; then
+    awk -F'\t' '{ printf "    %2d) %s  %s\n", NR, $2, $1 }' "$WORK_DIR/vaults.tsv"
+    ask KUSHI_VAULT_ID "Vault number or id:"
+    if [[ "$KUSHI_VAULT_ID" =~ ^[0-9]+$ ]] && (( KUSHI_VAULT_ID <= $(wc -l < "$WORK_DIR/vaults.tsv") )); then
+      KUSHI_VAULT_ID=$(awk -F'\t' -v n="$KUSHI_VAULT_ID" 'NR == n { print $1 }' "$WORK_DIR/vaults.tsv")
+    fi
+  else
+    note "The key sees no vault to list; type the vault id instead."
+    ask KUSHI_VAULT_ID "Vault id:"
+  fi
+fi
+[[ -n "$KUSHI_VAULT_ID" ]] || { warn "vault id can't be empty"; exit 1; }
+pause
+
+# ── Kushi note ────────────────────────────────────────────────────────────
+stage "Choose the Kushi note"
+say "Path of the note inside the vault: exactly the path the key is scoped to."
+ask KUSHI_PATH "Note path (….md):"
+KUSHI_PATH="${KUSHI_PATH#/}"
+[[ "$KUSHI_PATH" == *.md ]] || { warn "the note path must end in .md"; exit 1; }
+say ""
+say "Entries go at the end of this section (added at the end of the note if"
+say "missing). Type '$NO_HEADING' to append at the end of the note instead."
+ask KUSHI_HEADING "Heading:"
+[[ -n "$KUSHI_HEADING" ]] || KUSHI_HEADING="$DEFAULT_HEADING"
+if [[ "$KUSHI_HEADING" == "$NO_HEADING" ]]; then
+  KUSHI_HEADING=""
+elif [[ ! "$KUSHI_HEADING" =~ ^#{1,6}\ [^[:space:]] ]]; then
+  warn "'$KUSHI_HEADING' isn't a Markdown heading like '# records'"; exit 1
+fi
+note "Kushi has no read-only check for an append-only key; the test at the end"
+note "is where you see the first line arrive."
+printf '  %s✓%s %s : %s  %s\n' "$GREEN" "$RESET" "$KUSHI_VAULT_ID" "$KUSHI_PATH" "${KUSHI_HEADING:-(end of note)}"
+pause
+fi
+
+# ── KV namespace and wrangler.toml ────────────────────────────────────────
 stage "KV namespace and wrangler.toml"
-say "The Relay remembers each Pebble delivery id for 30 days in KV, to skip duplicates."
+say "The Relay remembers each Pebble delivery id written to WSPC for 30 days in KV,"
+say "to skip duplicates. (Kushi deduplicates on its side; the binding is always there.)"
 wrangler kv namespace list 2>/dev/null > "$WORK_DIR/kv.json" || echo '[]' > "$WORK_DIR/kv.json"
 kv_id=$(toml_str id | grep -v '<' || true)
 if [[ -n "$kv_id" ]] && jq -e --arg id "$kv_id" 'any(.[]; .id == $id)' "$WORK_DIR/kv.json" >/dev/null 2>&1; then
@@ -473,10 +612,20 @@ else
 fi
 
 git check-ignore -q "$CONFIG" 2>/dev/null || warn "$CONFIG is not git-ignored: don't commit it (this repo is public)"
-LIB_V=$(toml_escape "$WSPC_LIBRARY_ID") PATH_V=$(toml_escape "$DESTINATION_PATH") \
+# A Destination not chosen loses its [vars] lines (and its comment line).
+USE_WSPC=$USE_WSPC USE_KUSHI=$USE_KUSHI \
+LIB_V=$(toml_escape "${WSPC_LIBRARY_ID:-}") PATH_V=$(toml_escape "${DESTINATION_PATH:-}") \
+K_ORIGIN_V=$(toml_escape "${KUSHI_ORIGIN:-}") K_VAULT_V=$(toml_escape "${KUSHI_VAULT_ID:-}") \
+K_PATH_V=$(toml_escape "${KUSHI_PATH:-}") K_HEADING_V=$(toml_escape "${KUSHI_HEADING:-}") \
 TZ_V=$(toml_escape "$TIMEZONE") KV_V=$(toml_escape "$kv_id") awk '
+  ENVIRON["USE_WSPC"] == 0  && (/^# WSPC Drive Destination/ || /^(WSPC_LIBRARY_ID|DESTINATION_PATH)[[:space:]]*=/) { next }
+  ENVIRON["USE_KUSHI"] == 0 && (/^# Kushi Destination/ || /^# Section to append under/ || /^KUSHI_[A-Z_]+[[:space:]]*=/) { next }
   /^WSPC_LIBRARY_ID[[:space:]]*=/  { print "WSPC_LIBRARY_ID = \"" ENVIRON["LIB_V"] "\""; next }
   /^DESTINATION_PATH[[:space:]]*=/ { print "DESTINATION_PATH = \"" ENVIRON["PATH_V"] "\""; next }
+  /^KUSHI_ORIGIN[[:space:]]*=/     { print "KUSHI_ORIGIN = \"" ENVIRON["K_ORIGIN_V"] "\""; next }
+  /^KUSHI_VAULT_ID[[:space:]]*=/   { print "KUSHI_VAULT_ID = \"" ENVIRON["K_VAULT_V"] "\""; next }
+  /^KUSHI_PATH[[:space:]]*=/       { print "KUSHI_PATH = \"" ENVIRON["K_PATH_V"] "\""; next }
+  /^KUSHI_HEADING[[:space:]]*=/    { print "KUSHI_HEADING = \"" ENVIRON["K_HEADING_V"] "\""; next }
   /^TIMEZONE[[:space:]]*=/         { print "TIMEZONE = \"" ENVIRON["TZ_V"] "\""; next }
   /^id[[:space:]]*=/               { print "id = \"" ENVIRON["KV_V"] "\""; next }
   { print }
@@ -494,7 +643,7 @@ else
 fi
 pause
 
-# ── 7 ─────────────────────────────────────────────────────────────────────
+# ── Deploy ────────────────────────────────────────────────────────────────
 stage "Deploy the Worker"
 say "Deploys '$WORKER_NAME' to <your-subdomain>.workers.dev from this checkout."
 note "Secrets are set in the next stage; until then the Worker rejects every request."
@@ -513,15 +662,33 @@ WORKER_URL="${WORKER_URL%/}/"
 printf '  %s✓ deployed%s %s\n' "$GREEN" "$RESET" "$WORKER_URL"
 pause
 
-# ── 8 ─────────────────────────────────────────────────────────────────────
+# ── Secrets ───────────────────────────────────────────────────────────────
 stage "Worker secrets"
 existing_secrets=$(worker_secrets)
-if (( KEEP_WSPC_KEY )); then
-  note "WSPC_API_KEY: keeping the current one"
-else
-  printf '%s' "$WSPC_API_KEY" | wrangler secret put WSPC_API_KEY --name "$WORKER_NAME" >/dev/null
-  printf '  %s✓ set%s WSPC_API_KEY\n' "$GREEN" "$RESET"
-fi
+# put_or_drop NAME USE KEEP VALUE: set the secret of a chosen Destination, or
+# offer to delete a left-over one (the Relay treats it as half a config).
+put_or_drop() {
+  local name="$1" use="$2" keep="$3" value="$4"
+  if (( use )); then
+    if (( keep )); then
+      note "$name: keeping the current one"
+    else
+      printf '%s' "$value" | wrangler secret put "$name" --name "$WORKER_NAME" >/dev/null
+      printf '  %s✓ set%s %s\n' "$GREEN" "$RESET" "$name"
+    fi
+  elif grep -qx "$name" <<<"$existing_secrets"; then
+    say "The Worker still has $name from a Destination you didn't choose."
+    note "Left in place, the Relay sees a half-configured Destination and answers 503 (config_invalid)."
+    if confirm "Delete $name from the Worker?"; then
+      printf 'y\n' | wrangler secret delete "$name" --name "$WORKER_NAME" >/dev/null
+      printf '  %s✓ deleted%s %s\n' "$GREEN" "$RESET" "$name"
+    else
+      SKIPPED+=("delete the unused $name secret: npx wrangler secret delete $name")
+    fi
+  fi
+}
+put_or_drop WSPC_API_KEY "$USE_WSPC" "$KEEP_WSPC_KEY" "$WSPC_API_KEY"
+put_or_drop KUSHI_INTEGRATION_KEY "$USE_KUSHI" "$KEEP_KUSHI_KEY" "$KUSHI_INTEGRATION_KEY"
 if grep -qx PEBBLE_SIGNING_SECRET <<<"$existing_secrets" \
    && ! confirm "PEBBLE_SIGNING_SECRET is already set. Replace it? (then paste the new one into both gestures)"; then
   KEEP_SIGNING=1
@@ -541,7 +708,7 @@ else
 fi
 pause
 
-# ── 9 ─────────────────────────────────────────────────────────────────────
+# ── Pebble app ────────────────────────────────────────────────────────────
 stage "Point the Pebble app at the Relay"
 say "In the Pebble app: Index 01 settings → Webhook. Do this for BOTH gestures,"
 say "'Hold & talk' and 'Double click & hold':"
@@ -559,11 +726,11 @@ step "No extra headers"
 pause "Press Enter once both gestures are saved…"
 PEBBLE_SIGNING_SECRET=""
 
-# ── 10 ────────────────────────────────────────────────────────────────────
+# ── Test event ────────────────────────────────────────────────────────────
 stage "Send a test event"
 say "Watching the Worker's live log (wrangler tail) while you send a test event."
 say "The Relay answers a signed test event with 200 and writes nothing; a wrong"
-say "signing secret gets 401."
+say "signing secret gets 401, an incomplete Destination config 503."
 note "Starting wrangler tail (takes ~10 s to connect)…"
 wrangler tail "$WORKER_NAME" --format json > "$WORK_DIR/tail.json" 2>"$WORK_DIR/tail.err" &
 TAIL_PID=$!
@@ -583,6 +750,7 @@ if [[ -n "$seen" ]] && grep -qw 200 <<<"$statuses"; then
 elif [[ -n "$seen" ]]; then
   warn "The Worker answered: $seen"
   note "401 means the secret in the Pebble app doesn't match; re-run and replace it."
+  note "503 means a Destination is half configured; the config_invalid log line says what's missing."
   SKIPPED+=("get a 200 for the Pebble test event")
 else
   # The tail can miss requests (still connecting, proxy, …). The app's own
@@ -592,51 +760,70 @@ else
     printf '  %s✓%s test event accepted (HTTP 200): URL and signing secret match\n' "$GREEN" "$RESET"
   else
     warn "401 → the signing secret doesn't match (re-run and replace it)."
+    warn "503 → a Destination is half configured (see config_invalid in the logs)."
     warn "No response / 404 → check the URL is exactly $WORKER_URL"
     SKIPPED+=("get a 200 for the Pebble test event")
   fi
 fi
 pause
 
-# ── 11 ────────────────────────────────────────────────────────────────────
+# ── Record for real ───────────────────────────────────────────────────────
 stage "Optional: record for real"
-if [[ -z "$WSPC_API_KEY" ]]; then
-  note "The kept key isn't available here, so this check can't read the file."
-  note "Record a sentence and look at the end of $DESTINATION_PATH in WSPC Drive."
-elif confirm "Record a sentence on the ring and check that it lands in the file?"; then
-  before=$(last_entry)
+if confirm "Record a sentence on the ring and check that it lands in each Destination?"; then
+  before=""
+  (( USE_WSPC )) && [[ -n "$WSPC_API_KEY" ]] && before=$(last_entry)
   step "Record a short sentence with either gesture now."
-  say "Waiting up to 3 minutes for a new Entry…"
-  after="$before"
-  for _ in $(seq 1 36); do
-    sleep 5
-    after=$(last_entry)
-    [[ "$after" != "$before" ]] && break
-  done
-  if [[ "$after" != "$before" ]]; then
-    printf '  %s✓%s new Entry: %s\n' "$GREEN" "$RESET" "$after"
-  else
-    warn "No new Entry yet. Check the logs (next screen) for write_failed."
-    SKIPPED+=("confirm a real recording is appended to $DESTINATION_PATH")
+  if (( USE_WSPC )); then
+    if [[ -z "$WSPC_API_KEY" ]]; then
+      note "The kept WSPC key isn't available here; look at the end of $DESTINATION_PATH in WSPC Drive."
+    else
+      say "Waiting up to 3 minutes for a new Entry in WSPC Drive…"
+      after="$before"
+      for _ in $(seq 1 36); do
+        sleep 5
+        after=$(last_entry)
+        [[ "$after" != "$before" ]] && break
+      done
+      if [[ "$after" != "$before" ]]; then
+        printf '  %s✓%s new Entry in WSPC Drive: %s\n' "$GREEN" "$RESET" "$after"
+      else
+        warn "No new Entry in WSPC Drive yet. Check the logs (next screen) for write_failed."
+        SKIPPED+=("confirm a real recording is appended to $DESTINATION_PATH")
+      fi
+    fi
+  fi
+  if (( USE_KUSHI )); then
+    say ""
+    say "The append-only key can't read the note, so check Kushi yourself:"
+    step "Open $KUSHI_PATH in Kushi and look ${KUSHI_HEADING:+under '$KUSHI_HEADING' }at its end."
+    if ! confirm "Did the new line show up in Kushi?"; then
+      warn "Check the logs (next screen) for write_failed with destination \"kushi\"."
+      SKIPPED+=("confirm a real recording is appended to $KUSHI_PATH in Kushi")
+    fi
   fi
 fi
 pause
 
 finish
 say "Relay URL:    $WORKER_URL"
-say "Destination:  $WSPC_LIBRARY_ID : $DESTINATION_PATH ($TIMEZONE)"
+(( USE_WSPC ))  && say "WSPC Drive:   $WSPC_LIBRARY_ID : $DESTINATION_PATH"
+(( USE_KUSHI )) && say "Kushi:        $KUSHI_ORIGIN  $KUSHI_VAULT_ID : $KUSHI_PATH  ${KUSHI_HEADING:-(end of note)}"
+say "Time zone:    $TIMEZONE"
 [[ -n "$NEW_KEY_ID" ]] && say "WSPC key:     $NEW_KEY_ID ('$KEY_LABEL'); revoke with: wspc keys rm $NEW_KEY_ID"
+(( USE_KUSHI )) && say "Kushi key:    revoke it on $KUSHI_ORIGIN/account"
 say ""
 say "When a write fails, the only notice is a log line. Check it here:"
 step "Dashboard: $LOGS_URL"
 step "Live:      npx wrangler tail $WORKER_NAME"
-step "Filter:    event = write_failed  (the line includes the transcript text)"
+step "Filter:    event = write_failed  (destination says which; the line includes the transcript text)"
 warn "Workers Logs keep only 3 days."
+if (( USE_WSPC )); then
+  say ""
+  say "Housekeeping: revoke the experiment key 'pebble-relay-test' if it still exists:"
+  note "  wspc keys ls   then   wspc keys rm <its key_… id>"
+fi
 say ""
-say "Housekeeping: revoke the experiment key 'pebble-relay-test' if it still exists:"
-note "  wspc keys ls   then   wspc keys rm <its key_… id>"
-say ""
-say "Change the Destination or a key later by re-running: scripts/setup.sh"
+say "Change a Destination or a key later by re-running: scripts/setup.sh"
 printf '\n'
 }
 

@@ -3,10 +3,19 @@ main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
+# Two Destinations, each optional; configure at least one. A Destination that
+# is only partly configured makes the Relay answer 503 (config_invalid).
 [vars]
+TIMEZONE = "Asia/Tokyo"
+# WSPC Drive Destination: remove these lines (and the WSPC_API_KEY secret) to skip it.
 WSPC_LIBRARY_ID = "lib_XXXXXXXXXXXXXXXXXXXXXXXXXX"
 DESTINATION_PATH = "00-inbox/pebble-index-records.md"
-TIMEZONE = "Asia/Tokyo"
+# Kushi Destination: remove these lines (and the KUSHI_INTEGRATION_KEY secret) to skip it.
+KUSHI_ORIGIN = "https://kushi.example.com"
+KUSHI_VAULT_ID = "<vault id>"
+KUSHI_PATH = "inbox/pebble-index-records.md"
+# Section to append under; "" appends at the end of the note.
+KUSHI_HEADING = "# records"
 
 [[kv_namespaces]]
 binding = "DELIVERIES"
@@ -16,5 +25,7 @@ id = "<KV namespace id created by the wizard>"
 enabled = true
 
 # Secrets (set with `npx wrangler secret put`, never written here):
-#   WSPC_API_KEY
 #   PEBBLE_SIGNING_SECRET
+#   WSPC_API_KEY           (WSPC Destination only)
+#   KUSHI_INTEGRATION_KEY  (Kushi Destination only; a kushi_ik_… key with only
+#                           the append capability, scoped to the one note at KUSHI_PATH)

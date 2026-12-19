@@ -132,6 +132,7 @@ describe("giving up", () => {
     expect(drive.writes).toHaveLength(20);
     expect(writeFailed(logs)).toEqual({
       event: "write_failed",
+      destination: "wspc",
       delivery: "dlv_full",
       trigger: "double_click_and_hold",
       recordedAt: "2026-11-09T05:32:00.000Z",
